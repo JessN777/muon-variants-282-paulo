@@ -53,13 +53,14 @@ def test_timing_manifold_cap_scaling():
 
 
 def test_timing_compute_estimate_from_synthetic_csv(tmp_path):
-    """Hand-computed case. mlp128's planned manifold jobs execute 45,760
-    steps at the scenario cap (10 cd trials + 3 fresh = 13 x 3,520) plus the
-    3,520-step faithful rerun at cap 100. With manifold cap-5 s/step = 0.36
-    and every other measurement 0 the study's hours are:
+    """Hand-computed case. mlp128's planned manifold jobs execute 102,080
+    steps at the scenario cap (10 cd trials + 3 fresh + 16 joint-sampling
+    trials, report Limitations item iii = 29 x 3,520) plus the 3,520-step
+    faithful rerun at cap 100. With manifold cap-5 s/step = 0.36 and every
+    other measurement 0 the study's hours are:
 
-      cap 5:  (45760*0.36          + 3520*0.36*101/6) / 3600 = 10.5
-      cap 10: (45760*0.36*11/6     + 3520*0.36*101/6) / 3600 = 14.3
+      cap 5:  (102080*0.36          + 3520*0.36*101/6) / 3600 = 16.1
+      cap 10: (102080*0.36*11/6     + 3520*0.36*101/6) / 3600 = 24.6
 
     and the cap-10 total fits the 30-hour window, so the verdict must be
     'run Manifold Muon at dual-step cap 10'.
@@ -79,20 +80,20 @@ def test_timing_compute_estimate_from_synthetic_csv(tmp_path):
     assert rc == 0
     text = out.read_text()
     # the hand-computed row, with the (c+1)/(c0+1) scaling for caps 10 & 100
-    assert "| mlp128 | 10.5 | 10.5 | 14.3 | 14.3 |" in text
+    assert "| mlp128 | 16.1 | 16.1 | 24.6 | 24.6 |" in text
     for study in ("mlp256", "mlp512", "dense", "moe"):
         assert f"| {study} | 0.0 | 0.0 | 0.0 | 0.0 |" in text
-    assert "| **total** | **10.5** |" in text and "**14.3**" in text
+    assert "| **total** | **16.1** |" in text and "**24.6**" in text
     assert "run Manifold Muon at dual-step cap 10" in text
     assert "WARNING" not in text                     # every cell measured
     # independent cross-check of the arithmetic through study_hours
     t = timing.Timings(timing.read_measurements(csv_path, None))
     h5, m5 = timing.study_hours("mlp128", t, 5)
     assert h5 == m5 == pytest.approx(
-        (45760 * 0.36 + 3520 * 0.36 * 101 / 6) / 3600)
+        (102080 * 0.36 + 3520 * 0.36 * 101 / 6) / 3600)
     h10, m10 = timing.study_hours("mlp128", t, 10)
     assert h10 == m10 == pytest.approx(
-        (45760 * 0.36 * 11 / 6 + 3520 * 0.36 * 101 / 6) / 3600)
+        (102080 * 0.36 * 11 / 6 + 3520 * 0.36 * 101 / 6) / 3600)
 
 
 def test_timing_errors_without_measurements(tmp_path):

@@ -2441,9 +2441,16 @@ def fig_a3(df, logs, outdir) -> list[Path]:
 
 
 def fig_a4(df, logs, outdir) -> list[Path]:
-    """A4 — final validation loss vs test accuracy for every 1x MLP run."""
+    """A4 — final validation loss vs test accuracy for every 1x MLP run.
+
+    Excludes the MLP-128 joint-sampling limitations check (phase "joint" /
+    "joint_fresh"): those are a random sample over hyperparameters, not a
+    tuning trial of the main protocol, and would otherwise silently inflate
+    this figure's background scatter for the five optimizers that have them.
+    """
     m = (df["study"].isin(MLP_STUDIES) & (df["status"] == "completed")
-         & (df["phase"] != "smoke") & df["final_val_loss"].notna()
+         & ~df["phase"].isin(("smoke", "joint", "joint_fresh"))
+         & df["final_val_loss"].notna()
          & df["final_test_acc"].notna() & df["optimizer"].isin(OPT_ORDER))
     if "budget_multiplier" in df.columns:
         m &= df["budget_multiplier"] == 1.0
@@ -2775,6 +2782,57 @@ def fig_a8(df, logs, outdir) -> list[Path]:
         return _save(fig, outdir, "a8_divergence")
 
 
+def fig_a9(df, logs, outdir) -> list[Path]:
+    """A9 — MLP-128 joint-sampling limitations check (report §5, Discussion
+    -> Limitations item iii): each optimizer's coordinate-descent winner vs.
+    the best of its joint hyperparameter sample, with the other joint
+    trials shown as a faint strip for context."""
+    study = "mlp128"
+    check = an.joint_sampling_check(df, study)
+    if check.empty:
+        return _skip("a9_joint_sampling", "no completed MLP-128 joint-sampling trials")
+    opts = [o for o in OPT_ORDER if o in set(check["optimizer"])]
+    joint = df[(df["study"] == study) & (df["phase"] == "joint")
+               & (df["status"] == "completed")]
+    with style():
+        fig, axes = _subplots(1, 1, (FULL_W, 0.55 * len(opts) + 1.1))
+        ax = axes[0][0]
+        pos = _opt_rows(ax, opts, labels=True)
+        vals = []
+        by_opt = check.set_index("optimizer")
+        for opt in opts:
+            r = by_opt.loc[opt]
+            y, c, mk = pos[opt], OPT_COLOR[opt], OPT_MARKER[opt]
+            g = joint[joint["optimizer"] == opt]["final_val_loss"]
+            if len(g):
+                ax.plot(g, [y] * len(g), "o", color=c, ms=3.2, mec="white",
+                        mew=0.5, alpha=0.45, zorder=2)
+            ax.plot([r["cd_loss"], r["joint_loss"]], [y, y], color=c, lw=1.2,
+                    zorder=3)
+            ax.plot([r["cd_loss"]], [y], marker=mk, color=c, ms=8,
+                    linestyle="none", zorder=4)
+            ax.plot([r["joint_loss"]], [y], marker=mk, mfc="white", mec=c,
+                    mew=1.4, ms=9.5, linestyle="none", zorder=4)
+            vals += [r["cd_loss"], r["joint_loss"]] + list(g)
+        lo, hi = min(vals), max(vals)
+        span = max(hi - lo, 1e-9)
+        ax.set_xlim(lo - 0.12 * span, hi + 0.12 * span)
+        ax.set_xlabel(f"Final validation loss, {STUDY_LABEL[study]} "
+                      f"(seed 0; lower is better)")
+        n_med = int(check["n_joint"].median())
+        handles = [
+            Line2D([], [], marker="o", color=PALE, ms=8, linestyle="none",
+                   label="coordinate-descent winner"),
+            Line2D([], [], marker="o", mfc="white", mec=PALE, mew=1.4, ms=9.5,
+                   linestyle="none", label="best of the joint sample"),
+            Line2D([], [], marker="o", color=PALE, ms=3.2, mec="white", mew=0.5,
+                   alpha=0.45, linestyle="none",
+                   label=f"individual joint-sample trial (n≈{n_med} each)"),
+        ]
+        _legend(fig, handles, ncol=1)
+        return _save(fig, outdir, "a9_joint_sampling")
+
+
 # ===========================================================================
 # MoE figures (skipped until MoE fresh seeds exist)
 
@@ -2814,6 +2872,7 @@ def figure_plan(df: pd.DataFrame) -> list[tuple[str, object]]:
         ("a3_robustness", fig_a3), ("a4_loss_vs_accuracy", fig_a4),
         ("a5_manifold_audit", fig_a5), ("a6_attention_logits", fig_a6),
         ("a7_spectral_norms_by_layer", fig_a7), ("a8_divergence", fig_a8),
+        ("a9_joint_sampling", fig_a9),
         ("moe_figures", fig_moe),
     ]
     return plan
