@@ -622,22 +622,25 @@ def test_planned_job_counts_no_edge_scenario():
     no-change/no-edge scenario (matches the fake end-to-end run)."""
     counts = {s: len(studies.planned_jobs(s)) for s in studies.STUDIES}
     # mlp256/mlp512 run both tracks (DEVIATIONS.md #12): +64 cd jobs each,
-    # +3 pilot runs at mlp256
-    before_lionmuon = {"mlp128": 101, "mlp256": 161, "mlp512": 161,
+    # +3 pilot runs at mlp256. mlp128 also runs the joint-sampling
+    # limitations check (report Limitations item iii): +16 jobs per
+    # optimizer (96 total; +80 among the five pre-Lion-Muon optimizers).
+    before_lionmuon = {"mlp128": 181, "mlp256": 161, "mlp512": 161,
                        "dense": 101, "moe": 94}
     old = {s: sum(c["optimizer"] != "lionmuon" for c in studies.planned_jobs(s))
            for s in studies.STUDIES}
-    assert old == before_lionmuon and sum(old.values()) == 618
+    assert old == before_lionmuon and sum(old.values()) == 698
     # Lion-Muon adds, per study: cd 17 (lr 6 + wd 3 + alpha 4 + beta2 2 +
     # clip 2 new cells; the incumbent is shared) + 3 fresh seeds = 20 where
     # there is a coordinate descent; Stage A 6 + Stage B 6 = 12 on the
     # inherited track (mlp256/mlp512 run both: 32; moe: 12 + 3 fresh = 15).
-    # No faithful rerun and no init ablation for lionmuon.
+    # No faithful rerun and no init ablation for lionmuon. mlp128 also adds
+    # Lion-Muon's own 16 joint-sampling jobs (20 + 16 = 36).
     lion = {s: counts[s] - old[s] for s in studies.STUDIES}
-    assert lion == {"mlp128": 20, "mlp256": 32, "mlp512": 32, "dense": 20, "moe": 15}
-    assert counts == {"mlp128": 121, "mlp256": 193, "mlp512": 193,
+    assert lion == {"mlp128": 36, "mlp256": 32, "mlp512": 32, "dense": 20, "moe": 15}
+    assert counts == {"mlp128": 217, "mlp256": 193, "mlp512": 193,
                       "dense": 121, "moe": 109}
-    assert sum(counts.values()) == 737
+    assert sum(counts.values()) == 833
 
 
 # ---------------------------------------------------------------- exclusion
@@ -938,13 +941,18 @@ def test_lionmuon_run_config_identity_fields():
 def test_lionmuon_dag_phase1(study, tmp_path):
     dag = _dag_by_name(study, tmp_path)
     names = [n for n in dag if n.startswith("lionmuon_")]
-    assert names == [
+    expected = [
         "lionmuon_cd_p1_lr", "lionmuon_cd_p1_lr_edge", "lionmuon_cd_p1_wd",
         "lionmuon_cd_p1_alpha", "lionmuon_cd_p1_momentum", "lionmuon_cd_p1_clip",
         "lionmuon_cd_p2_lr", "lionmuon_cd_p2_lr_edge", "lionmuon_cd_p2_wd",
         "lionmuon_cd_p2_alpha", "lionmuon_cd_p2_momentum", "lionmuon_cd_p2_clip",
         "lionmuon_fresh",
     ]
+    if study == "mlp128":
+        # MLP-128 only: the joint-sampling limitations check (report
+        # Limitations item iii), appended after the shared tail.
+        expected = expected + ["lionmuon_joint", "lionmuon_joint_fresh"]
+    assert names == expected
     # waits on AdamW's whole chain, like muon and manifold
     assert set(dag["lionmuon_cd_p1_lr"].needs) == {"pilot", "adamw_cd_p2_clip"}
     assert dag["lionmuon_cd_p1_alpha"].needs == ("lionmuon_cd_p1_wd",)
@@ -959,6 +967,8 @@ def test_lionmuon_dag_full_retune(study, tmp_path):
     dag = _dag_by_name(study, tmp_path)
     names = {n for n in dag if n.startswith("lionmuon_")}
     cd = {n for n in _dag_by_name("mlp128", tmp_path) if n.startswith("lionmuon_")}
+    # MLP-128-only (joint-sampling limitations check)
+    cd -= {"lionmuon_joint", "lionmuon_joint_fresh"}
     assert names == cd | {"lionmuon_stage_a", "lionmuon_edge", "lionmuon_stage_b",
                           "lionmuon_edge_b"}
     assert dag["lionmuon_stage_a"].needs == ("adamw_edge_b",)

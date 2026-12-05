@@ -78,6 +78,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import statistics
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -122,6 +123,9 @@ __all__ = [
     "budget_halflr_configs",
     "init_ablation_configs",
     "faithful_configs",
+    "JOINT_TRIALS_PER_OPT",
+    "joint_configs",
+    "joint_fresh_configs",
     "build_dag",
     "planned_jobs",
     "trial_counts",
@@ -174,6 +178,12 @@ LIONMUON_ALPHA_GRID: tuple[float, ...] = (3.0, 10.0, 30.0, 100.0, 300.0)
 LIONMUON_BETA2_GRID: tuple[float, ...] = (0.9, 0.95, 0.99)
 QUARTER_OCTAVE_KS: tuple[float, ...] = (-0.75, -0.5, -0.25, 0.25, 0.5, 0.75)
 MAX_EDGE_TRIALS = 2
+
+#: MLP-128 joint-sampling limitations check (report §5, Discussion ->
+#: Limitations item iii: "Tuning one hyperparameter at a time can miss
+#: interactions between them"). Per optimizer, comparable to its own
+#: coordinate-descent trial count at MLP-128 (13-18).
+JOINT_TRIALS_PER_OPT = 16
 
 _RULES = {"adamw": None, "muon": "keller", "moonlight": "moonlight",
           "manifold": None, "muonall": "keller", "lionmuon": "moonlight"}
@@ -921,6 +931,80 @@ def faithful_configs(study: str, view: ResultsView,
 
 
 # ---------------------------------------------------------------------------
+# MLP-128 joint-sampling limitations check (report Limitations item iii)
+
+def _joint_sample(opt: str, defaults: dict, sv: dict) -> list[dict]:
+    """JOINT_TRIALS_PER_OPT value-dicts, each an independent random draw of
+    every cd_hypers(opt) axis, all drawn from the SAME per-axis candidate
+    grids coordinate descent's own first pass would use (_grid_values
+    anchored at ``defaults`` = cd_defaults, never the CD-accepted state) --
+    so the only thing that differs from coordinate descent is combining the
+    axes jointly instead of one at a time. Deduplicated and deterministic
+    per (study, opt) via a seeded RNG."""
+    axes = {hp: _grid_values(hp, opt, defaults, sv) for hp in cd_hypers(opt)}
+    hps = sorted(axes)
+    rng = random.Random(f"{sv['study']}:{opt}:joint")
+    seen: set[tuple] = set()
+    draws: list[dict] = []
+    while len(draws) < JOINT_TRIALS_PER_OPT:
+        draw = {hp: rng.choice(axes[hp]) for hp in hps}
+        key = tuple(draw[hp] for hp in hps)
+        if key in seen:
+            continue
+        seen.add(key)
+        vals = dict(defaults)
+        for hp, v in draw.items():
+            vals[_state_key(hp, opt)] = v
+        draws.append(vals)
+    return draws
+
+
+def joint_configs(study: str, opt: str, view: ResultsView,
+                  config_dir=None) -> list[dict]:
+    """MLP-128 only. JOINT_TRIALS_PER_OPT seed-0 trials for ``opt``, sampled
+    jointly over the hyperparameters it coordinate-descends on (cd_hypers),
+    to check whether one-at-a-time tuning missed an interaction (report §5
+    Limitations item iii). Gated on this optimizer's CD winner being
+    available, so there is a coordinate-descent result to compare against."""
+    if study != "mlp128":
+        return []
+    best = best_config(study, opt, view, config_dir)
+    if best is None:
+        return []
+    sv = load_study(study, config_dir)
+    group = _adamw_group_for(study, opt, view, config_dir, track="cd")
+    if opt in AUX_ADAMW_OPTIMIZERS and group is None:
+        return []
+    defaults = cd_defaults(sv, opt)
+    return [run_config(sv, opt, "joint", vals, seed=0, adamw_group=group)
+            for vals in _joint_sample(opt, defaults, sv)]
+
+
+def joint_fresh_configs(study: str, opt: str, view: ResultsView,
+                        config_dir=None) -> list[dict]:
+    """Fresh-seed (1..final_seed_count()) reruns of the joint sample's best
+    config -- ONLY if it beat the coordinate-descent winner at seed 0 by
+    more than the study's acceptance threshold (2x pilot seed std), the
+    SAME bar coordinate descent itself uses to accept a change. A seed-0
+    joint-sampling win is otherwise just as subject to the winner's curse as
+    any coordinate-descent cell, so it is confirmed before being reported
+    (report Limitations item iii). Empty until every joint trial for this
+    optimizer is done."""
+    joint = joint_configs(study, opt, view, config_dir)
+    if not joint or not all(view.done(c) for c in joint):
+        return []
+    std = pilot_seed_std(study, view, config_dir)
+    cd_best = best_config(study, opt, view, config_dir)
+    if std is None or cd_best is None:
+        return []
+    cd_loss = view.loss(cd_best)
+    _, winner_cfg, joint_loss = _winner([(None, c) for c in joint], view)
+    if cd_loss - joint_loss <= 2 * std:
+        return []
+    return [_rerun_of(winner_cfg, "joint_fresh", s) for s in _fresh_seeds()]
+
+
+# ---------------------------------------------------------------------------
 # the DAG
 
 @dataclass(frozen=True)
@@ -1070,6 +1154,14 @@ def _shared_phases(study: str, view: ResultsView, config_dir=None) -> list[Phase
         if opt in included:
             phases.append(Phase(f"{opt}_faithful", (f"{opt}_fresh",),
                                 faithful_for(opt)))
+    if study == "mlp128":
+        for opt in included:
+            phases.append(Phase(
+                f"{opt}_joint", (f"{opt}_fresh",),
+                lambda o=opt: joint_configs(study, o, view, config_dir)))
+            phases.append(Phase(
+                f"{opt}_joint_fresh", (f"{opt}_joint",),
+                lambda o=opt: joint_fresh_configs(study, o, view, config_dir)))
     return phases
 
 
@@ -1120,6 +1212,9 @@ def planned_jobs(study: str, config_dir=None) -> list[dict]:
                     vv[key] = v
                     add(run_config(sv, opt, "cd", vv, seed=0, adamw_group=g,
                                    cd_sweep=_sweep_label(hp, opt)))
+        if study == "mlp128":
+            for jv in _joint_sample(opt, vals, sv):
+                add(run_config(sv, opt, "joint", jv, seed=0, adamw_group=g))
         if study not in PHASE1_STUDIES:
             lrs = stage_a_grid(study, opt, config_dir)
             for lr in lrs:

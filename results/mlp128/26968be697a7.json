@@ -1,0 +1,80 @@
+{
+ "hash": "26968be697a7",
+ "schema_version": 1,
+ "config": {
+  "schema_version": 1,
+  "study": "mlp128",
+  "phase": "joint",
+  "arch": "mlp",
+  "width": 128,
+  "optimizer": "manifold",
+  "rule": null,
+  "lr": 0.1,
+  "wd": null,
+  "momentum": 0.98,
+  "adamw_betas": [
+   0.9,
+   0.95
+  ],
+  "adamw_eps": 1e-08,
+  "adamw_group_lr": 0.001,
+  "adamw_group_wd": 0.1,
+  "ns_steps": 5,
+  "ns_dtype": "fp32",
+  "manifold": {
+   "dual_cap": 5,
+   "tol": 1e-06,
+   "dual_lr": 0.01,
+   "msign_steps": 10
+  },
+  "init_projection": true,
+  "seed": 0,
+  "budget_multiplier": 1.0,
+  "branch": null,
+  "budget_base_steps": 3520,
+  "budget_unit": "images",
+  "batch": 256,
+  "seq_len": null,
+  "grad_clip": null,
+  "schedule": {
+   "kind": "wsd",
+   "warmup_frac_of_1x": 0.05,
+   "decay_frac": 0.2
+  },
+  "precision": "fp32",
+  "router_aux_loss_coef": null,
+  "eval": {
+   "every_steps": 176,
+   "val_small_tokens": null,
+   "val_final": "full"
+  },
+  "data": {
+   "dataset": "cifar5m",
+   "version": "cifar5m-v1-b7ab24dec8fd"
+  }
+ },
+ "status": "completed",
+ "diverged_at_step": null,
+ "final_val_loss": 1.1833041687011718,
+ "final_val_acc": 0.5947,
+ "final_test_loss": 1.1981493347167969,
+ "final_test_acc": 0.5764,
+ "train_val_gap": 0.0884694818637588,
+ "flops": {
+  "model": 2310096814080,
+  "optimizer": 47969034510080,
+  "total": 50279131324160
+ },
+ "dual_steps_mean": 3.5099431818181817,
+ "msign_calls_mean": 5.422727272727273,
+ "edge_rule_fired": null,
+ "wall_clock_s": 266.14542746543884,
+ "started_at": "2026-11-24T00:59:40.903754+00:00",
+ "finished_at": "2026-11-24T01:04:07.050429+00:00",
+ "device": "cpu",
+ "hostname": "Jessicaspc1",
+ "precision": "fp32",
+ "torch_version": "2.15.0+cpu",
+ "transformers_version": "4.57.6",
+ "git_commit": "41c87769fc99637f2d3ad1f06f3b83543b2f1811"
+}

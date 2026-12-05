@@ -1,0 +1,75 @@
+{
+ "hash": "51c1a959e65f",
+ "schema_version": 1,
+ "config": {
+  "schema_version": 1,
+  "study": "mlp128",
+  "phase": "joint",
+  "arch": "mlp",
+  "width": 128,
+  "optimizer": "muonall",
+  "rule": "keller",
+  "lr": 0.08,
+  "wd": 0.03,
+  "momentum": 0.98,
+  "adamw_betas": [
+   0.9,
+   0.95
+  ],
+  "adamw_eps": 1e-08,
+  "adamw_group_lr": null,
+  "adamw_group_wd": null,
+  "ns_steps": 5,
+  "ns_dtype": "fp32",
+  "manifold": null,
+  "init_projection": false,
+  "seed": 0,
+  "budget_multiplier": 1.0,
+  "branch": null,
+  "budget_base_steps": 3520,
+  "budget_unit": "images",
+  "batch": 256,
+  "seq_len": null,
+  "grad_clip": null,
+  "schedule": {
+   "kind": "wsd",
+   "warmup_frac_of_1x": 0.05,
+   "decay_frac": 0.2
+  },
+  "precision": "fp32",
+  "router_aux_loss_coef": null,
+  "eval": {
+   "every_steps": 176,
+   "val_small_tokens": null,
+   "val_final": "full"
+  },
+  "data": {
+   "dataset": "cifar5m",
+   "version": "cifar5m-v1-b7ab24dec8fd"
+  }
+ },
+ "status": "diverged",
+ "diverged_at_step": 352,
+ "final_val_loss": null,
+ "final_val_acc": null,
+ "final_test_loss": null,
+ "final_test_acc": null,
+ "train_val_gap": null,
+ "flops": {
+  "model": 231009681408,
+  "optimizer": 407607615360,
+  "total": 638617296768
+ },
+ "dual_steps_mean": null,
+ "msign_calls_mean": null,
+ "edge_rule_fired": null,
+ "wall_clock_s": 8.396117925643921,
+ "started_at": "2026-11-24T01:17:14.958394+00:00",
+ "finished_at": "2026-11-24T01:17:23.354512+00:00",
+ "device": "cpu",
+ "hostname": "Jessicaspc1",
+ "precision": "fp32",
+ "torch_version": "2.15.0+cpu",
+ "transformers_version": "4.57.6",
+ "git_commit": "41c87769fc99637f2d3ad1f06f3b83543b2f1811"
+}

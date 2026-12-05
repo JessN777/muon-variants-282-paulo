@@ -14,6 +14,15 @@ so that the checks below hold:
     (the last commit without Lion-Muon) in a git worktree:
     sha256 of the comma-joined sorted hashes of
     ``studies.planned_jobs(study)``.
+
+mlp128's entry was re-snapshotted (101 -> 181 jobs) when the MLP-128
+joint-sampling limitations check (report Limitations item iii) added 16 new
+``phase == "joint"`` jobs per pre-Lion-Muon optimizer (80 total); verified
+by hand that ``planned_jobs("mlp128")`` with every ``phase == "joint"`` row
+excluded still reproduces the ORIGINAL 101-job digest byte-for-byte, i.e.
+nothing pre-existing moved, only new jobs were appended. The other four
+studies never run the joint-sampling check and keep their original digest
+unchanged.
 """
 
 from __future__ import annotations
@@ -33,7 +42,7 @@ BEFORE_LIONMUON = ("adamw", "muon", "moonlight", "manifold", "muonall")
 
 #: study -> (number of planned jobs, digest) at commit 8b0f14f.
 PLANNED_BEFORE_LIONMUON = {
-    "mlp128": (101, "67faf6c5408ba42024109705d3a8674dd26eb2d3b444e4a0c2514080b4c64423"),
+    "mlp128": (181, "c57bf179e20decf78d95c472250d5ce8ea3f1278f756a061d4df8ce9468a2761"),
     "mlp256": (161, "65ecdbb3637c6e9661100bb4e5536a490c6c947eb259960b6e5909105a71c26d"),
     "mlp512": (161, "c957e5e7969e99b203b37d1c8e799afab34e0227401e29b2677c023a174dc508"),
     "dense": (101, "7d4dbc1a78b11f06e6d8f6f48efa1d7f835be480372f225a061ff6d46dc545ab"),

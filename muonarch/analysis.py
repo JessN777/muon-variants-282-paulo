@@ -839,6 +839,110 @@ def edge_rule_report(df: pd.DataFrame) -> str:
 
 
 # ---------------------------------------------------------------------------
+# MLP-128 joint-sampling limitations check (report §5 Limitations item iii)
+
+def _pilot_std(df: pd.DataFrame, study: str) -> float | None:
+    """Sample std (ddof=1) of the study's 3-seed AdamW pilot, mirroring
+    studies.pilot_seed_std but read straight off ``df`` (analysis.py imports
+    no other muonarch module). None until the pilot is complete; +inf if any
+    pilot run diverged."""
+    pilot = df[(df["study"] == study) & (df["optimizer"] == "adamw")
+               & (df["phase"] == "pilot")]
+    if pilot.empty:
+        return None
+    if (pilot["status"] == "diverged").any():
+        return float("inf")
+    losses = pilot["final_val_loss"].dropna()
+    if len(losses) < 2:
+        return None
+    return float(losses.std(ddof=1))
+
+
+def _cd_winner_loss(df: pd.DataFrame, study: str, opt: str) -> float | None:
+    """Seed-0 final validation loss of the coordinate-descent winner: the
+    ``cd`` row whose (lr + _CD_OTHER_HYPERS) match the optimizer's fresh-seed
+    context exactly (fresh-seed runs rerun the winner verbatim, only phase
+    and seed differ — same construction ``_lr_sweep_rows`` uses). None
+    without completed fresh-seed runs or a matching cd row."""
+    fresh = _fresh(df, study, opt)
+    if fresh.empty:
+        return None
+    keys = ("lr",) + tuple(k for k in _CD_OTHER_HYPERS if k in df.columns)
+    target = tuple(_hyper_key(fresh.iloc[0].get(k)) for k in keys)
+    cd = df[(df["study"] == study) & (df["optimizer"] == opt)
+            & (df["phase"] == "cd") & (df["status"] == "completed")]
+    if cd.empty:
+        return None
+    match = cd[cd.apply(lambda r: tuple(_hyper_key(r.get(k)) for k in keys)
+                        == target, axis=1)]
+    if match.empty:
+        return None
+    return float(match["final_val_loss"].iloc[0])
+
+
+def joint_sampling_check(df: pd.DataFrame, study: str = "mlp128") -> pd.DataFrame:
+    """Each optimizer's coordinate-descent winner vs. the best of its
+    MLP-128 joint hyperparameter sample (report §5 Discussion -> Limitations
+    item iii: "Tuning one hyperparameter at a time can miss interactions
+    between them").
+
+    One row per optimizer with a completed joint sample: ``cd_loss``
+    (seed-0 loss of the exact fresh-seed config), ``joint_loss`` (best
+    seed-0 loss among ``phase == "joint"`` rows), ``margin`` (cd_loss minus
+    joint_loss — positive means the joint sample beat coordinate descent),
+    ``n_joint`` (joint trials completed), ``threshold`` (2x the study's
+    pilot seed std — the SAME acceptance rule coordinate descent itself
+    uses) and ``beats_cd`` (whether margin clears that threshold). This
+    compares single seed-0 draws, a weaker standard than the 3-seed
+    SEED_RULE_CAVEAT used for headline results — a config with ``beats_cd``
+    True still needs a fresh-seed rerun before being reported as real.
+    """
+    std = _pilot_std(df, study)
+    rows = []
+    for opt in OPTIMIZERS:
+        cd_loss = _cd_winner_loss(df, study, opt)
+        if cd_loss is None:
+            continue
+        joint = df[(df["study"] == study) & (df["optimizer"] == opt)
+                   & (df["phase"] == "joint") & (df["status"] == "completed")]
+        joint = joint.dropna(subset=["final_val_loss"])
+        if joint.empty:
+            continue
+        joint_loss = float(joint["final_val_loss"].min())
+        margin = cd_loss - joint_loss
+        threshold = 2.0 * std if std is not None else float("nan")
+        rows.append({
+            "optimizer": opt,
+            "cd_loss": cd_loss,
+            "joint_loss": joint_loss,
+            "margin": margin,
+            "n_joint": int(len(joint)),
+            "threshold": threshold,
+            "beats_cd": bool(std is not None and margin > threshold),
+        })
+    return pd.DataFrame(rows)
+
+
+def joint_sampling_report(df: pd.DataFrame, study: str = "mlp128") -> str:
+    """Human-readable summary of ``joint_sampling_check``, one line per
+    optimizer, for the console and for drafting the report's Limitations
+    sentence."""
+    check = joint_sampling_check(df, study)
+    if check.empty:
+        return f"No completed joint-sampling trials for {study} yet."
+    lines = [f"Joint sampling vs. coordinate descent, {study} "
+             f"({SEED_RULE_CAVEAT}):"]
+    for _, r in check.iterrows():
+        verdict = "BEATS cd" if r["beats_cd"] else "no better than cd"
+        lines.append(
+            f"  {r['optimizer']}: cd={r['cd_loss']:.4f} "
+            f"joint={r['joint_loss']:.4f} (n={r['n_joint']}) "
+            f"margin={r['margin']:+.4f} threshold={r['threshold']:.4f} "
+            f"-> {verdict}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Log selection (headline fresh-seed runs only)
 
 def _completed_fresh_hashes(df: pd.DataFrame | None) -> set | None:
