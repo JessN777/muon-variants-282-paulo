@@ -943,6 +943,258 @@ def joint_sampling_report(df: pd.DataFrame, study: str = "mlp128") -> str:
 
 
 # ---------------------------------------------------------------------------
+# Dense AdamW learning-rate check (peer review; DEVIATIONS.md #16)
+
+#: Check phase -> the headline phase it stands in for when one check learning
+#: rate is used as the AdamW baseline (adamw_lr_check_baseline).
+ADAMW_LR_CHECK_PHASES = {
+    "adamw_lr_check": "fresh_seed",
+    "adamw_lr_check_constant": "budget_constant",
+    "adamw_lr_check_branch": "budget_branch",
+    "adamw_lr_check_halflr": "budget_halflr",
+}
+
+
+def _lr_check_rows(df: pd.DataFrame, study: str) -> pd.DataFrame:
+    return df[(df["study"] == study) & (df["optimizer"] == "adamw")
+              & df["phase"].isin(list(ADAMW_LR_CHECK_PHASES))
+              & (df["status"] == "completed")]
+
+
+def _lr_is(series: pd.Series, lr: float) -> pd.Series:
+    return pd.Series(np.isclose(series.to_numpy(dtype=float), lr, rtol=1e-9,
+                                atol=0.0), index=series.index)
+
+
+def adamw_lr_check_lrs(df: pd.DataFrame, study: str = "dense") -> list[float]:
+    """The learning rates the check ran at the 1x budget, ascending."""
+    rows = _lr_check_rows(df, study)
+    rows = rows[rows["phase"] == "adamw_lr_check"]
+    return sorted({float(x) for x in rows["lr"].dropna()})
+
+
+def adamw_lr_check_baseline(df: pd.DataFrame, study: str, lr: float) -> pd.DataFrame:
+    """``df`` with ``study``'s headline AdamW rows replaced by the check's
+    AdamW runs at learning rate ``lr`` (its 1x runs, 2x constant runs, decay
+    branches, and the half-LR guard of that curve, which runs at lr/2),
+    relabelled to the headline phase names. token_speedup_range,
+    flop_speedup_range and speedup_extrapolation then measure every optimizer
+    against that AdamW baseline, unchanged. Rows of other studies and other
+    optimizers are untouched."""
+    chk = _lr_check_rows(df, study)
+    curve = chk["phase"].isin(["adamw_lr_check", "adamw_lr_check_constant",
+                               "adamw_lr_check_branch"])
+    keep = (curve & _lr_is(chk["lr"], lr)) | (
+        (chk["phase"] == "adamw_lr_check_halflr") & _lr_is(chk["lr"], lr * 0.5))
+    alt = chk[keep].copy()
+    alt["phase"] = alt["phase"].map(ADAMW_LR_CHECK_PHASES)
+    rest = df[~((df["study"] == study) & (df["optimizer"] == "adamw"))]
+    out = pd.concat([rest, alt], ignore_index=True)
+    out.attrs = dict(df.attrs)
+    return out
+
+
+def _lr_check_curve_complete(df: pd.DataFrame, study: str, lr: float) -> bool:
+    """True iff every check seed has the full curve at ``lr``: the 1x run,
+    the 2x constant run and the three decay branches."""
+    chk = _lr_check_rows(df, study)
+    at = chk[_lr_is(chk["lr"], lr)]
+    seeds = sorted({int(s) for s in at.loc[at["phase"] == "adamw_lr_check", "seed"]})
+    if not seeds:
+        return False
+    for s in seeds:
+        r = at[at["seed"] == s]
+        if (r["phase"] == "adamw_lr_check").sum() != 1:
+            return False
+        if (r["phase"] == "adamw_lr_check_constant").sum() != 1:
+            return False
+        br = r[r["phase"] == "adamw_lr_check_branch"]
+        if sorted(br["budget_multiplier"].astype(float)) != [0.125, 0.25, 0.5]:
+            return False
+    return True
+
+
+def adamw_lr_check(df: pd.DataFrame, study: str = "dense") -> pd.DataFrame:
+    """Final validation loss of AdamW at each check learning rate (fresh
+    seeds, 1x budget), compared with the CONTROL: the selected learning rate
+    rerun in the same check, so both sides come from the same machine.
+
+    One row per learning rate: ``lr``, ``losses`` (by seed), ``mean``,
+    ``std``; ``gain`` (control minus this lr, per seed: positive means this
+    lr reached a lower loss) with its mean ``gain_mean``; and ``real``, the
+    paper's seed rule (seed_rule: every paired gain has one sign and the mean
+    exceeds twice the larger of the two seed stds -- SEED_RULE_CAVEAT).  The
+    control's row instead carries ``vs_headline``: control minus the
+    headline fresh-seed run of the same seed, i.e. how far the check's
+    machine reproduces the original runs.  Empty until the control exists.
+    """
+    rows = _lr_check_rows(df, study)
+    rows = rows[(rows["phase"] == "adamw_lr_check")
+                & (rows["budget_multiplier"] == 1.0)]
+    head = _fresh(df, study, "adamw")
+    if rows.empty or head.empty:
+        return pd.DataFrame()
+    selected = float(head["lr"].iloc[0])
+    by_lr = {}
+    for lr in adamw_lr_check_lrs(df, study):
+        r = rows[_lr_is(rows["lr"], lr)].sort_values("seed")
+        by_lr[lr] = {int(s): float(l) for s, l in zip(r["seed"], r["final_val_loss"])}
+    control = next((v for lr, v in by_lr.items() if np.isclose(lr, selected)), None)
+    if control is None:
+        return pd.DataFrame()
+    head_by_seed = {int(s): float(l) for s, l in zip(head["seed"], head["final_val_loss"])}
+    out = []
+    for lr, losses in by_lr.items():
+        vals = np.array([losses[s] for s in sorted(losses)])
+        rec = {"lr": lr, "multiple": lr / selected, "losses": losses,
+               "mean": float(vals.mean()),
+               "std": float(vals.std(ddof=1)) if len(vals) > 1 else float("nan"),
+               "gain": None, "gain_mean": float("nan"), "real": False,
+               "vs_headline": None}
+        if np.isclose(lr, selected):
+            rec["vs_headline"] = {s: losses[s] - head_by_seed[s]
+                                  for s in sorted(losses) if s in head_by_seed}
+        else:
+            seeds = sorted(set(losses) & set(control))
+            gain = np.array([control[s] - losses[s] for s in seeds])
+            c = np.array([control[s] for s in seeds])
+            mine = np.array([losses[s] for s in seeds])
+            std_c = float(c.std(ddof=1)) if len(c) > 1 else float("nan")
+            std_m = float(mine.std(ddof=1)) if len(mine) > 1 else float("nan")
+            rec["gain"] = dict(zip(seeds, gain.tolist()))
+            rec["gain_mean"] = float(gain.mean()) if len(gain) else float("nan")
+            rec["real"] = seed_rule(gain, (std_c, std_m)) if len(gain) else False
+        out.append(rec)
+    return pd.DataFrame(out)
+
+
+def adamw_lr_check_speedups(df: pd.DataFrame, study: str = "dense") -> pd.DataFrame:
+    """Every optimizer's token and FLOP speedup range against each AdamW
+    baseline that has a complete curve: ``selected`` (the headline one) and
+    each check learning rate with a full curve. Columns ``baseline``,
+    ``optimizer``, ``token_min``, ``token_max``, ``flop_min``, ``flop_max``,
+    ``extrapolated``."""
+    frames = [("selected", df)]
+    for lr in adamw_lr_check_lrs(df, study):
+        if _lr_check_curve_complete(df, study, lr):
+            frames.append((f"lr={lr:g}", adamw_lr_check_baseline(df, study, lr)))
+    out = []
+    for name, d in frames:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tok = token_speedup_range(study, d)
+            fl = flop_speedup_range(study, d)
+            ex = speedup_extrapolation(study, d)
+        for opt in tok.index:
+            out.append({
+                "baseline": name, "optimizer": opt,
+                "token_min": tok.loc[opt, "speedup_min"],
+                "token_max": tok.loc[opt, "speedup_max"],
+                "flop_min": fl.loc[opt, "speedup_min"] if opt in fl.index else float("nan"),
+                "flop_max": fl.loc[opt, "speedup_max"] if opt in fl.index else float("nan"),
+                "extrapolated": bool(ex.loc[opt, "extrapolated"]) if opt in ex.index else False,
+            })
+    return pd.DataFrame(out)
+
+
+def adamw_lr_check_gaps(df: pd.DataFrame, study: str = "dense") -> pd.DataFrame:
+    """What the AdamW baseline changes besides speedups, recomputed for the
+    headline baseline (``selected``) and each check learning rate (its 1x
+    runs as ``study``'s AdamW): every variant's mean final-loss gap to AdamW
+    on ``study`` (variant minus AdamW, paired by seed) and whether the seed
+    rule separates it (``gap_real``), and the paper's dense-vs-MoE test
+    (h3_interaction: per seed, gap on MoE minus gap on dense) with its mean,
+    std and verdict.  Variant runs are the headline fresh-seed runs."""
+    frames = [("selected", df)] + [
+        (f"lr={lr:g}", adamw_lr_check_baseline(df, study, lr))
+        for lr in adamw_lr_check_lrs(df, study)]
+    out = []
+    for name, d in frames:
+        inter = h3_interaction(d)
+        for opt in OPTIMIZERS:
+            if opt == "adamw":
+                continue
+            pair = _paired_vs(d, study, opt, "adamw")
+            if pair is None:
+                continue
+            diffs, stds = pair
+            rec = {"baseline": name, "optimizer": opt,
+                   "gap_mean": float(diffs.mean()),
+                   "gap_real": seed_rule(diffs, stds),
+                   "h4_mean": float("nan"), "h4_std": float("nan"), "h4_real": False}
+            if opt in inter.index:
+                rec.update(h4_mean=float(inter.loc[opt, "mean_gap_diff"]),
+                           h4_std=float(inter.loc[opt, "std_gap_diff"]),
+                           h4_real=bool(inter.loc[opt, "real"]))
+            out.append(rec)
+    return pd.DataFrame(out)
+
+
+def adamw_lr_check_report(df: pd.DataFrame, study: str = "dense") -> str:
+    """Markdown summary of the check: the loss table, the speedup table under
+    each baseline, and the devices the runs used. Numbers only: it states
+    what the seed rule says and makes no other judgement."""
+    chk = adamw_lr_check(df, study)
+    if chk.empty:
+        return f"No completed AdamW learning-rate check runs for {study} yet.\n"
+    lines = [f"# AdamW learning-rate check, {study}", "",
+             f"Fresh seeds, 1x budget. Gain = control minus this lr (positive: "
+             f"lower loss than the control). Seed rule: {SEED_RULE_CAVEAT}.", "",
+             "| lr | x selected | loss by seed | mean | std | gain by seed | mean gain | seed rule |",
+             "|---|---|---|---|---|---|---|---|"]
+    for _, r in chk.iterrows():
+        losses = ", ".join(f"{v:.4f}" for _, v in sorted(r["losses"].items()))
+        if r["gain"] is None:
+            gain, gm, rule = "control", "", ""
+        else:
+            gain = ", ".join(f"{v:+.4f}" for _, v in sorted(r["gain"].items()))
+            gm = f"{r['gain_mean']:+.4f}"
+            rule = "real" if r["real"] else "not separated"
+        lines.append(f"| {r['lr']:g} | {r['multiple']:g} | {losses} | {r['mean']:.4f} "
+                     f"| {r['std']:.4f} | {gain} | {gm} | {rule} |")
+    ctrl = chk[chk["vs_headline"].notna()]
+    if not ctrl.empty:
+        d = ctrl.iloc[0]["vs_headline"]
+        lines += ["", "Control minus the headline fresh-seed run, by seed: "
+                  + ", ".join(f"seed {s}: {v:+.4f}" for s, v in sorted(d.items()))]
+    a = df[(df["study"] == study) & (df["optimizer"] == "adamw")]
+    dev_chk = sorted({str(x) for x in a.loc[a["phase"].isin(list(ADAMW_LR_CHECK_PHASES)), "device"].dropna()})
+    dev_head = sorted({str(x) for x in df.loc[(df["study"] == study) & (df["phase"] == "fresh_seed"), "device"].dropna()})
+    lines += [f"Devices: check runs {dev_chk}; headline fresh-seed runs {dev_head}.", ""]
+    gp = adamw_lr_check_gaps(df, study)
+    if not gp.empty:
+        lines += ["## Loss gaps and the dense-vs-MoE test against each AdamW baseline", "",
+                  f"Gap = variant minus AdamW on {study} (negative: variant lower), "
+                  "seed rule as above. Dense-vs-MoE = per seed, gap on MoE minus gap on "
+                  f"{study}; detected iff |mean| > 2 std. Variant runs are the headline ones; "
+                  "a check baseline mixes them with AdamW runs from the check's machine "
+                  "(see the control row above).", "",
+                  "| baseline | optimizer | gap | gap separated | MoE minus dense: mean | std | detected |",
+                  "|---|---|---|---|---|---|---|"]
+        for _, r in gp.iterrows():
+            lines.append(f"| {r['baseline']} | {r['optimizer']} | {r['gap_mean']:+.4f} | "
+                         f"{'yes' if r['gap_real'] else 'no'} | {r['h4_mean']:+.4f} | "
+                         f"{r['h4_std']:.4f} | {'yes' if r['h4_real'] else 'no'} |")
+        lines.append("")
+    sp = adamw_lr_check_speedups(df, study)
+    if not sp.empty:
+        lines += ["## Speedups against each AdamW baseline", "",
+                  "Range over the 3 curve seeds x 3 optimizer seeds; * = some cell extrapolated beyond the largest AdamW budget.", "",
+                  "| baseline | optimizer | token speedup | FLOP speedup |", "|---|---|---|---|"]
+        for _, r in sp.iterrows():
+            star = "*" if r["extrapolated"] else ""
+            lines.append(f"| {r['baseline']} | {r['optimizer']} | "
+                         f"{r['token_min']:.2f}-{r['token_max']:.2f}{star} | "
+                         f"{r['flop_min']:.2f}-{r['flop_max']:.2f}{star} |")
+        missing = [lr for lr in adamw_lr_check_lrs(df, study)
+                   if not _lr_check_curve_complete(df, study, lr)
+                   and not np.isclose(lr, float(_fresh(df, study, "adamw")["lr"].iloc[0]))]
+        if missing:
+            lines += ["", "No complete curve yet for lr " + ", ".join(f"{x:g}" for x in missing) + "."]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
 # Log selection (headline fresh-seed runs only)
 
 def _completed_fresh_hashes(df: pd.DataFrame | None) -> set | None:

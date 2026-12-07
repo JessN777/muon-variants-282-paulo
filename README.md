@@ -70,6 +70,12 @@ It holds `train.bin` (45,045,743 tokens), `val.bin` (2,000,000 tokens), `tokeniz
 `scripts/prepare_fineweb.py` can rebuild it from the raw text, but a different library version
 can change the tokens, and the code would then refuse to run. Use the download.
 
+## Dense AdamW learning-rate check (peer review)
+
+DEVIATIONS.md #16. 35 extra dense runs (AdamW at 1e-3, 2e-3, 4e-3 on 3 fresh seeds, plus
+budget curves at 2e-3 and 4e-3); `--study dense` runs only these, since everything else is done.
+Then `uv run python scripts/adamw_lr_check.py` writes `tables/adamw_lr_check.md`.
+
 ## Running a study
 
 Runs are resumable and keyed by a hash of their config; finished runs are never repeated.

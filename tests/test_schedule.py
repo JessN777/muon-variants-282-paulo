@@ -185,3 +185,10 @@ def test_make_schedule_rejects_unknown_kind():
     with pytest.raises(ValueError, match="kind"):
         make_schedule({"budget_base_steps": 100, "budget_multiplier": 1,
                        "schedule": {"kind": "cosine"}})
+
+
+def test_checkpoint_phases():
+    """Only the 2x runs that branches resume from save checkpoints: the
+    headline budget curve and the dense AdamW lr check's (DEVIATIONS.md #16)."""
+    from muonarch.schedule import CHECKPOINT_PHASES
+    assert CHECKPOINT_PHASES == ("budget_constant", "adamw_lr_check_constant")

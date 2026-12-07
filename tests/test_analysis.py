@@ -1442,3 +1442,128 @@ def test_main_table_rows_follow_the_figure_order_and_labels(lion_df, tmp_path):
     for study in ("mlp128", "dense", "moe"):
         for opt in an.OPTIMIZERS:
             assert an.has_accepted_lr_sweep(lion_df, study, opt), (study, opt)
+
+
+# ------------------------------------------- dense AdamW lr check (#16)
+#
+# A fresh synthetic world plus check runs on dense: the control (the selected
+# lr, reproducing the headline runs to within LR_CHECK_HW), a 2x lr whose
+# seeds straddle the control (not separated), and a 4x lr that sits
+# LR_CHECK_DELTA below the planted AdamW curve at every budget, with its own
+# complete curve (the half-LR guard loses).
+
+LR_CHECK_DELTA = 0.01
+LR_CHECK_HW = 1e-4
+LR2_OFF = {1: 3e-3, 2: -3e-3, 3: 1e-3}
+
+
+def _lr_check_world(root: Path) -> None:
+    make_world(root)
+    d1, sel = D1["dense"], BEST_LR["adamw"]
+    for seed in (1, 2, 3):
+        base = curve("dense", d1) + SEED_EPS[seed]
+        _write_result(root, _cfg("dense", "adamw", "adamw_lr_check", seed, sel, 0.01, 1.0),
+                      base + LR_CHECK_HW)
+        _write_result(root, _cfg("dense", "adamw", "adamw_lr_check", seed, 2 * sel, 0.01, 1.0),
+                      base + LR_CHECK_HW + LR2_OFF[seed])
+        _write_result(root, _cfg("dense", "adamw", "adamw_lr_check", seed, 4 * sel, 0.01, 1.0),
+                      base - LR_CHECK_DELTA)
+        for m in (0.125, 0.25, 0.5):
+            _write_result(root, _cfg("dense", "adamw", "adamw_lr_check_branch", seed,
+                                     4 * sel, 0.01, m), curve("dense", m * d1) - LR_CHECK_DELTA)
+        _write_result(root, _cfg("dense", "adamw", "adamw_lr_check_constant", seed,
+                                 4 * sel, 0.01, 2.0), curve("dense", 2 * d1) - LR_CHECK_DELTA)
+    _write_result(root, _cfg("dense", "adamw", "adamw_lr_check_halflr", 1, 2 * sel, 0.01, 2.0),
+                  curve("dense", 2 * d1) - LR_CHECK_DELTA + 0.01)
+
+
+@pytest.fixture(scope="module")
+def lr_check_df(tmp_path_factory):
+    root = tmp_path_factory.mktemp("lr_check_world")
+    _lr_check_world(root)
+    return an.load_results(root)
+
+
+def test_lr_check_rows_stay_out_of_headline(df, lr_check_df):
+    for fn in (an.token_speedup_range, an.flop_speedup_range):
+        a, b = fn("dense", df), fn("dense", lr_check_df)
+        assert list(a.index) == list(b.index)
+        assert np.allclose(a["speedup_min"], b["speedup_min"])
+        assert np.allclose(a["speedup_max"], b["speedup_max"])
+    assert len(an._fresh(lr_check_df, "dense", "adamw")) == 3
+
+
+def test_lr_check_losses_and_seed_rule(lr_check_df):
+    chk = an.adamw_lr_check(lr_check_df, "dense").set_index("multiple")
+    assert list(chk.index) == [1.0, 2.0, 4.0]
+    ctrl = chk.loc[1.0]
+    assert ctrl["gain"] is None and not ctrl["real"]
+    assert all(v == pytest.approx(LR_CHECK_HW, abs=1e-12)
+               for v in ctrl["vs_headline"].values())
+    two = chk.loc[2.0]                       # straddles the control: not separated
+    assert [round(v, 6) for v in two["gain"].values()] == [-3e-3, 3e-3, -1e-3]
+    assert not two["real"]
+    four = chk.loc[4.0]                      # lower on every seed by DELTA + HW
+    assert all(v == pytest.approx(LR_CHECK_DELTA + LR_CHECK_HW) for v in four["gain"].values())
+    assert four["real"]
+
+
+def test_lr_check_baseline_relabels_one_curve(lr_check_df):
+    sel = BEST_LR["adamw"]
+    alt = an.adamw_lr_check_baseline(lr_check_df, "dense", 4 * sel)
+    a = alt[(alt["study"] == "dense") & (alt["optimizer"] == "adamw")]
+    assert sorted(a["phase"].unique()) == [
+        "budget_branch", "budget_constant", "budget_halflr", "fresh_seed"]
+    assert np.allclose(a.loc[a["phase"] != "budget_halflr", "lr"], 4 * sel)
+    assert np.allclose(a.loc[a["phase"] == "budget_halflr", "lr"], 2 * sel)
+    others = lr_check_df[~((lr_check_df["study"] == "dense")
+                           & (lr_check_df["optimizer"] == "adamw"))]
+    assert len(alt) - len(a) == len(others)
+    assert an._lr_check_curve_complete(lr_check_df, "dense", 4 * sel)
+    assert not an._lr_check_curve_complete(lr_check_df, "dense", 2 * sel)
+
+
+def test_lr_check_speedups_against_shifted_curve(lr_check_df):
+    sp = an.adamw_lr_check_speedups(lr_check_df, "dense")
+    sel = BEST_LR["adamw"]
+    assert sorted(sp["baseline"].unique()) == ["lr=0.4", "selected"]
+    head = an.token_speedup_range("dense", lr_check_df)
+    s0 = sp[sp["baseline"] == "selected"].set_index("optimizer")
+    assert np.allclose(s0.loc[head.index, "token_min"], head["speedup_min"])
+    # against the curve shifted down by DELTA: solve a D^-b + g - DELTA = curve(s D1)
+    a_, b_, _ = CURVES["dense"]
+    d1 = D1["dense"]
+    s4 = sp[sp["baseline"] == f"lr={4 * sel:g}"].set_index("optimizer")
+    for opt in ("muon", "moonlight", "muonall"):
+        s = PLANTED["dense"][opt]
+        expect = ((s * d1) ** -b_ + LR_CHECK_DELTA / a_) ** (-1 / b_) / d1
+        # rel 1e-2: the planted +-2e-5 seed offsets move D by ~0.5% this far
+        # down the shifted curve
+        assert s4.loc[opt, "token_min"] == pytest.approx(expect, rel=1e-2)
+        assert s4.loc[opt, "token_max"] == pytest.approx(expect, rel=1e-2)
+        assert expect < s                    # a better AdamW shrinks the speedup
+    assert s4.loc["adamw", "token_min"] == pytest.approx(1.0, rel=1e-2)
+
+
+def test_lr_check_report(lr_check_df, df):
+    rep = an.adamw_lr_check_report(lr_check_df, "dense")
+    assert "| 0.4 | 4 |" in rep and "| real |" in rep and "not separated" in rep
+    assert "Control minus the headline" in rep
+    assert "## Speedups against each AdamW baseline" in rep
+    assert "No complete curve yet for lr 0.2." in rep
+    assert an.adamw_lr_check_report(df, "dense").startswith("No completed")
+
+
+def test_lr_check_gaps_shift_by_the_baseline(lr_check_df):
+    gp = an.adamw_lr_check_gaps(lr_check_df, "dense")
+    sel = gp[gp["baseline"] == "selected"].set_index("optimizer")
+    four = gp[gp["baseline"] == "lr=0.4"].set_index("optimizer")
+    head = an.h3_interaction(lr_check_df)
+    for opt in ("muon", "moonlight", "muonall", "manifold"):
+        # AdamW sits DELTA lower on every seed: each dense gap grows by DELTA,
+        # so MoE-minus-dense shrinks by DELTA
+        assert four.loc[opt, "gap_mean"] == pytest.approx(sel.loc[opt, "gap_mean"] + LR_CHECK_DELTA)
+        assert four.loc[opt, "h4_mean"] == pytest.approx(sel.loc[opt, "h4_mean"] - LR_CHECK_DELTA)
+        assert sel.loc[opt, "h4_mean"] == pytest.approx(head.loc[opt, "mean_gap_diff"])
+    rep = an.adamw_lr_check_report(lr_check_df, "dense")
+    assert "## Loss gaps and the dense-vs-MoE test" in rep

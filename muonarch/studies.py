@@ -126,6 +126,13 @@ __all__ = [
     "JOINT_TRIALS_PER_OPT",
     "joint_configs",
     "joint_fresh_configs",
+    "ADAMW_LR_CHECK_STUDIES",
+    "ADAMW_LR_CHECK_MULTS",
+    "ADAMW_LR_CHECK_CURVE_MULTS",
+    "adamw_lr_check_configs",
+    "adamw_lr_check_constant_configs",
+    "adamw_lr_check_branch_configs",
+    "adamw_lr_check_halflr_configs",
     "build_dag",
     "planned_jobs",
     "trial_counts",
@@ -184,6 +191,20 @@ MAX_EDGE_TRIALS = 2
 #: interactions between them"). Per optimizer, comparable to its own
 #: coordinate-descent trial count at MLP-128 (13-18).
 JOINT_TRIALS_PER_OPT = 16
+
+#: Dense AdamW learning-rate check (peer review, Dec 2026; DEVIATIONS.md #16).
+#: Coordinate descent kept AdamW's dense lr at 1e-3 although 4e-3 was better
+#: on seed 0 by 0.056, just under the 0.058 acceptance threshold. Every
+#: speedup is measured against AdamW, so the check reruns AdamW at these
+#: multiples of its selected lr on the fresh seeds. 1.0 repeats the selected
+#: config on the machine that runs the check, so every comparison is paired
+#: within one machine.
+ADAMW_LR_CHECK_STUDIES: tuple[str, ...] = ("dense",)
+ADAMW_LR_CHECK_MULTS: tuple[float, ...] = (1.0, 2.0, 4.0)
+#: Multiples that also get a complete AdamW budget curve (2x constant runs,
+#: their decay branches, the half-LR 2x guard), so every speedup can be
+#: recomputed against that baseline whatever the check shows.
+ADAMW_LR_CHECK_CURVE_MULTS: tuple[float, ...] = (2.0, 4.0)
 
 _RULES = {"adamw": None, "muon": "keller", "moonlight": "moonlight",
           "manifold": None, "muonall": "keller", "lionmuon": "moonlight"}
@@ -1005,6 +1026,102 @@ def joint_fresh_configs(study: str, opt: str, view: ResultsView,
 
 
 # ---------------------------------------------------------------------------
+# Dense AdamW learning-rate check (peer review; DEVIATIONS.md #16)
+#
+# Phase names of their own, so the headline analysis (which reads
+# fresh_seed / budget_* rows) never mixes these runs in;
+# analysis.adamw_lr_check_* reads them.
+
+def _adamw_lr_check_best(study: str, view: ResultsView, config_dir=None):
+    if study not in ADAMW_LR_CHECK_STUDIES:
+        return None
+    if "adamw" not in _included(load_study(study, config_dir)):
+        return None
+    return best_config(study, "adamw", view, config_dir)
+
+
+def adamw_lr_check_configs(study: str, view: ResultsView,
+                           config_dir=None) -> list[dict]:
+    """AdamW's selected config rerun at ADAMW_LR_CHECK_MULTS x its lr on the
+    fresh seeds (everything else unchanged), phase "adamw_lr_check". Empty
+    outside ADAMW_LR_CHECK_STUDIES or before AdamW's tuning is done."""
+    best = _adamw_lr_check_best(study, view, config_dir)
+    if best is None:
+        return []
+    return [_rerun_of(best, "adamw_lr_check", s, lr=best["lr"] * m)
+            for m in ADAMW_LR_CHECK_MULTS for s in _fresh_seeds()]
+
+
+def adamw_lr_check_constant_configs(study: str, view: ResultsView,
+                                    config_dir=None) -> list[dict]:
+    """Per ADAMW_LR_CHECK_CURVE_MULTS lr: the 2x run per fresh seed, decaying
+    over its own last 20% and saving the branch checkpoints
+    (schedule.CHECKPOINT_PHASES) -- budget_constant_configs at that lr."""
+    best = _adamw_lr_check_best(study, view, config_dir)
+    if best is None:
+        return []
+    return [_rerun_of(best, "adamw_lr_check_constant", s,
+                      lr=best["lr"] * m, budget_multiplier=2.0)
+            for m in ADAMW_LR_CHECK_CURVE_MULTS for s in _fresh_seeds()]
+
+
+def adamw_lr_check_branch_configs(study: str, view: ResultsView,
+                                  config_dir=None) -> list[dict]:
+    """The 0.125x/0.25x/0.5x decay branches off each check constant run --
+    budget_branch_configs for the check's curves."""
+    out = []
+    for const in adamw_lr_check_constant_configs(study, view, config_dir):
+        base = const["budget_base_steps"]
+        parent = runner.config_hash(const)
+        for m in CHECKPOINT_FRACTIONS:
+            out.append(_rerun_of(
+                const, "adamw_lr_check_branch", const["seed"],
+                budget_multiplier=m,
+                branch={"parent_hash": parent,
+                        "checkpoint_step": checkpoint_step(base, m)},
+            ))
+    return out
+
+
+def adamw_lr_check_halflr_configs(study: str, view: ResultsView,
+                                  config_dir=None) -> list[dict]:
+    """The half-LR 2x guard of each check curve, with budget_halflr_configs'
+    promotion rule: seed 1 always; the other seeds only if seed 1's half-LR
+    run beats seed 1's constant run of that curve."""
+    by_curve: dict[float, dict[int, dict]] = {}
+    for c in adamw_lr_check_constant_configs(study, view, config_dir):
+        by_curve.setdefault(c["lr"], {})[c["seed"]] = c
+    out = []
+    for lr, by_seed in by_curve.items():
+        half1 = _rerun_of(by_seed[1], "adamw_lr_check_halflr", 1, lr=lr * 0.5)
+        out.append(half1)
+        l_half, l_const = view.loss(half1), view.loss(by_seed[1])
+        if l_half is not None and l_const is not None and l_half < l_const:
+            for s in _fresh_seeds()[1:]:
+                out.append(_rerun_of(by_seed[s], "adamw_lr_check_halflr", s,
+                                     lr=lr * 0.5))
+    return out
+
+
+def _adamw_lr_check_phases(study: str, view: ResultsView,
+                           config_dir=None) -> list["Phase"]:
+    if study not in ADAMW_LR_CHECK_STUDIES:
+        return []
+    if "adamw" not in _included(load_study(study, config_dir)):
+        return []
+    return [
+        Phase("adamw_lr_check", ("adamw_fresh",),
+              lambda: adamw_lr_check_configs(study, view, config_dir)),
+        Phase("adamw_lr_check_constant", ("adamw_lr_check",),
+              lambda: adamw_lr_check_constant_configs(study, view, config_dir)),
+        Phase("adamw_lr_check_branch", ("adamw_lr_check_constant",),
+              lambda: adamw_lr_check_branch_configs(study, view, config_dir)),
+        Phase("adamw_lr_check_halflr", ("adamw_lr_check_constant",),
+              lambda: adamw_lr_check_halflr_configs(study, view, config_dir)),
+    ]
+
+
+# ---------------------------------------------------------------------------
 # the DAG
 
 @dataclass(frozen=True)
@@ -1162,6 +1279,7 @@ def _shared_phases(study: str, view: ResultsView, config_dir=None) -> list[Phase
             phases.append(Phase(
                 f"{opt}_joint_fresh", (f"{opt}_joint",),
                 lambda o=opt: joint_fresh_configs(study, o, view, config_dir)))
+    phases += _adamw_lr_check_phases(study, view, config_dir)
     return phases
 
 
@@ -1259,6 +1377,26 @@ def planned_jobs(study: str, config_dir=None) -> list[dict]:
                                           "checkpoint_step": checkpoint_step(base, m)}))
             const1 = _rerun_of(winner, "budget_constant", 1, budget_multiplier=2.0)
             add(_rerun_of(const1, "budget_halflr", 1, lr=winner["lr"] * 0.5))
+            if study in ADAMW_LR_CHECK_STUDIES:
+                for m in ADAMW_LR_CHECK_MULTS:
+                    for s in _fresh_seeds():
+                        add(_rerun_of(winner, "adamw_lr_check", s,
+                                      lr=winner["lr"] * m))
+                for m in ADAMW_LR_CHECK_CURVE_MULTS:
+                    lr = winner["lr"] * m
+                    for s in _fresh_seeds():
+                        const = _rerun_of(winner, "adamw_lr_check_constant", s,
+                                          lr=lr, budget_multiplier=2.0)
+                        add(const)
+                        parent = runner.config_hash(const)
+                        for f in CHECKPOINT_FRACTIONS:
+                            add(_rerun_of(const, "adamw_lr_check_branch", s,
+                                          budget_multiplier=f,
+                                          branch={"parent_hash": parent,
+                                                  "checkpoint_step": checkpoint_step(base, f)}))
+                    c1 = _rerun_of(winner, "adamw_lr_check_constant", 1,
+                                   lr=lr, budget_multiplier=2.0)
+                    add(_rerun_of(c1, "adamw_lr_check_halflr", 1, lr=lr * 0.5))
     return list(jobs.values())
 
 

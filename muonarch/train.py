@@ -100,6 +100,7 @@ from muonarch.models import MLP_OUT, build_model
 from muonarch.optim import build_optimizers
 from muonarch.schedule import (
     CHECKPOINT_FRACTIONS,
+    CHECKPOINT_PHASES,
     branch_steps,
     checkpoint_step,
     make_schedule,
@@ -643,7 +644,7 @@ def run(cfg: dict, root: Path | str, device: str | torch.device | None = None,
             next(batches)
 
     ckpt_steps = {}
-    if cfg["phase"] == "budget_constant":
+    if cfg["phase"] in CHECKPOINT_PHASES:
         ckpt_steps = {checkpoint_step(base, m): m for m in CHECKPOINT_FRACTIONS}
 
     # ---- FLOP bookkeeping ----------------------------------------------
