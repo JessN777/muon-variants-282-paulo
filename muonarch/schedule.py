@@ -41,6 +41,7 @@ from typing import Callable
 
 __all__ = [
     "CHECKPOINT_FRACTIONS",
+    "CHECKPOINT_PHASES",
     "warmup_steps",
     "branch_steps",
     "checkpoint_step",
@@ -50,6 +51,11 @@ __all__ = [
 
 #: Budget multipliers at which the constant (2x) run saves branch checkpoints.
 CHECKPOINT_FRACTIONS: tuple[float, ...] = (0.125, 0.25, 0.5)
+
+#: Phases whose (2x) runs save the branch checkpoints above: the headline
+#: AdamW budget curve, and the dense AdamW learning-rate check's own curves
+#: (studies.adamw_lr_check_constant_configs; DEVIATIONS.md #16).
+CHECKPOINT_PHASES: tuple[str, ...] = ("budget_constant", "adamw_lr_check_constant")
 
 
 def warmup_steps(base_steps_1x: int, frac: float = 0.05) -> int:

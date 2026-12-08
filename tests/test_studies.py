@@ -569,6 +569,111 @@ def test_halflr_promotion_both_ways(tmp_path):
     assert all(c["lr"] == pytest.approx(consts[1]["lr"] / 2) for c in halfs)
 
 
+# ------------------------------------------------- dense AdamW lr check (#16)
+
+def _dense_adamw_done(root):
+    plant_pilot(root, "dense", (1.0, 1.01, 1.02))
+    complete_cd(root, "dense", "adamw")
+    return studies.best_config("dense", "adamw", view_of(root))
+
+
+_VARIED = ("phase", "seed", "lr", "budget_multiplier", "branch")
+
+
+def _same_except(cfg, best, varied=_VARIED):
+    keys = (set(cfg) | set(best)) - set(varied) - {"cd_sweep", "edge_trial"}
+    return all(cfg.get(k) == best.get(k) for k in keys)
+
+
+def test_adamw_lr_check_configs(tmp_path):
+    view = view_of(tmp_path)
+    assert studies.adamw_lr_check_configs("dense", view) == []   # AdamW untuned
+    best = _dense_adamw_done(tmp_path)
+    view = view_of(tmp_path)
+    cfgs = studies.adamw_lr_check_configs("dense", view)
+    assert [(c["lr"] / best["lr"], c["seed"]) for c in cfgs] == [
+        (m, s) for m in (1.0, 2.0, 4.0) for s in (1, 2, 3)]
+    for c in cfgs:
+        assert c["phase"] == "adamw_lr_check" and c["optimizer"] == "adamw"
+        assert c["budget_multiplier"] == 1.0 and c["branch"] is None
+        assert _same_except(c, best)
+    # the 1.0x control repeats the fresh-seed config under its own hash
+    fresh = {c["seed"]: c for c in studies.fresh_seed_configs("dense", "adamw", view)}
+    for c in cfgs[:3]:
+        assert _same_except(c, fresh[c["seed"]], ("phase",))
+        assert runner.config_hash(c) != runner.config_hash(fresh[c["seed"]])
+    assert len({runner.config_hash(c) for c in cfgs}) == 9
+
+
+def test_adamw_lr_check_only_dense(tmp_path):
+    plant_pilot(tmp_path, "mlp128", (1.0, 1.01, 1.02))
+    complete_cd(tmp_path, "mlp128", "adamw")
+    view = view_of(tmp_path)
+    assert studies.adamw_lr_check_configs("mlp128", view) == []
+    assert studies.adamw_lr_check_constant_configs("mlp128", view) == []
+    names = [p.name for p in studies.build_dag("mlp128", view)]
+    assert not any(n.startswith("adamw_lr_check") for n in names)
+
+
+def test_adamw_lr_check_dag(tmp_path):
+    names = {p.name: p.needs for p in studies.build_dag("dense", view_of(tmp_path))}
+    assert names["adamw_lr_check"] == ("adamw_fresh",)
+    assert names["adamw_lr_check_constant"] == ("adamw_lr_check",)
+    assert names["adamw_lr_check_branch"] == ("adamw_lr_check_constant",)
+    assert names["adamw_lr_check_halflr"] == ("adamw_lr_check_constant",)
+
+
+def test_adamw_lr_check_curves(tmp_path):
+    from muonarch.schedule import CHECKPOINT_PHASES
+    best = _dense_adamw_done(tmp_path)
+    view = view_of(tmp_path)
+    consts = studies.adamw_lr_check_constant_configs("dense", view)
+    assert [(c["lr"] / best["lr"], c["seed"]) for c in consts] == [
+        (m, s) for m in (2.0, 4.0) for s in (1, 2, 3)]
+    for c in consts:
+        assert c["phase"] == "adamw_lr_check_constant"
+        assert c["phase"] in CHECKPOINT_PHASES          # saves branch checkpoints
+        assert c["budget_multiplier"] == 2.0 and c["branch"] is None
+        assert _same_except(c, best)
+    branches = studies.adamw_lr_check_branch_configs("dense", view)
+    assert len(branches) == 18
+    by_parent = {runner.config_hash(c): c for c in consts}
+    for b in branches:
+        parent = by_parent[b["branch"]["parent_hash"]]
+        assert b["phase"] == "adamw_lr_check_branch"
+        assert (b["seed"], b["lr"]) == (parent["seed"], parent["lr"])
+        m = b["budget_multiplier"]
+        assert m in (0.125, 0.25, 0.5)
+        assert b["branch"]["checkpoint_step"] == checkpoint_step(2441, m)
+    # half-LR guard: seed 1 per curve, promoted per curve like budget_halflr
+    halfs = studies.adamw_lr_check_halflr_configs("dense", view)
+    assert [(h["lr"] / best["lr"], h["seed"]) for h in halfs] == [(1.0, 1), (2.0, 1)]
+    by = {(c["lr"], c["seed"]): c for c in consts}
+    for h in halfs:
+        assert h["phase"] == "adamw_lr_check_halflr" and h["budget_multiplier"] == 2.0
+        plant(tmp_path, by[(h["lr"] * 2, 1)], 2.0)
+    plant(tmp_path, halfs[0], 1.9)     # 2x curve: half-LR wins -> promoted
+    plant(tmp_path, halfs[1], 2.1)     # 4x curve: half-LR loses -> seed 1 only
+    halfs = studies.adamw_lr_check_halflr_configs("dense", view_of(tmp_path))
+    assert [(h["lr"] / best["lr"], h["seed"]) for h in halfs] == [
+        (1.0, 1), (1.0, 2), (1.0, 3), (2.0, 1)]
+
+
+def test_adamw_lr_check_leaves_headline_budget_curve_alone(tmp_path):
+    _dense_adamw_done(tmp_path)
+    view = view_of(tmp_path)
+    headline = (studies.budget_constant_configs("dense", view)
+                + studies.budget_branch_configs("dense", view)
+                + studies.budget_halflr_configs("dense", view))
+    check = (studies.adamw_lr_check_configs("dense", view)
+             + studies.adamw_lr_check_constant_configs("dense", view)
+             + studies.adamw_lr_check_branch_configs("dense", view)
+             + studies.adamw_lr_check_halflr_configs("dense", view))
+    assert not ({runner.config_hash(c) for c in headline}
+                & {runner.config_hash(c) for c in check})
+    assert all(c["phase"].startswith("budget_") for c in headline)
+
+
 # ---------------------------------------------------------------- ablations
 
 def test_init_ablation_configs(tmp_path):
@@ -620,14 +725,19 @@ def test_every_generated_config_hashes_cleanly(tmp_path, driver):
 def test_planned_job_counts_no_edge_scenario():
     """Gate-report numbers: the planning enumeration under the documented
     no-change/no-edge scenario (matches the fake end-to-end run)."""
-    counts = {s: len(studies.planned_jobs(s)) for s in studies.STUDIES}
+    # The dense AdamW lr check (DEVIATIONS.md #16) is counted on its own at
+    # the end; everything above it is the pre-review plan, unchanged.
+    def plan(s):
+        return [c for c in studies.planned_jobs(s)
+                if not c["phase"].startswith("adamw_lr_check")]
+    counts = {s: len(plan(s)) for s in studies.STUDIES}
     # mlp256/mlp512 run both tracks (DEVIATIONS.md #12): +64 cd jobs each,
     # +3 pilot runs at mlp256. mlp128 also runs the joint-sampling
     # limitations check (report Limitations item iii): +16 jobs per
     # optimizer (96 total; +80 among the five pre-Lion-Muon optimizers).
     before_lionmuon = {"mlp128": 181, "mlp256": 161, "mlp512": 161,
                        "dense": 101, "moe": 94}
-    old = {s: sum(c["optimizer"] != "lionmuon" for c in studies.planned_jobs(s))
+    old = {s: sum(c["optimizer"] != "lionmuon" for c in plan(s))
            for s in studies.STUDIES}
     assert old == before_lionmuon and sum(old.values()) == 698
     # Lion-Muon adds, per study: cd 17 (lr 6 + wd 3 + alpha 4 + beta2 2 +
@@ -641,6 +751,10 @@ def test_planned_job_counts_no_edge_scenario():
     assert counts == {"mlp128": 217, "mlp256": 193, "mlp512": 193,
                       "dense": 121, "moe": 109}
     assert sum(counts.values()) == 833
+    # lr check, dense only: 3 lrs x 3 fresh seeds, then per curve lr (2) 3
+    # constant 2x runs + 9 branches + the seed-1 half-LR guard = 9 + 2 x 13.
+    check = {s: len(studies.planned_jobs(s)) - counts[s] for s in studies.STUDIES}
+    assert check == {"mlp128": 0, "mlp256": 0, "mlp512": 0, "dense": 35, "moe": 0}
 
 
 # ---------------------------------------------------------------- exclusion
