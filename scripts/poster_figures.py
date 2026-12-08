@@ -125,6 +125,9 @@ def speedups(df) -> dict:
     return out
 
 
+START_FRAC = 0.2  # training-loss panels show 20%-100% of training
+
+
 def plot_training_loss(curves: dict, out: Path) -> None:
     fig, axs = plt.subplots(3, 2, figsize=(6.5, 7.0))
     for ax, st in zip(axs.flat, STUDIES):
@@ -140,10 +143,14 @@ def plot_training_loss(curves: dict, out: Path) -> None:
         ax.axvspan(0.8 * full, full, color="#f3f3f3", zorder=0, lw=0)
         ax.text(0.9 * full, 1.0, "LR decay", transform=ax.get_xaxis_transform(),
                 ha="center", va="bottom", fontsize=8.5, color="#777")
-        finals = [y[-1] for _, y in curves[st].values()]
-        lo, hi = min(finals), max(finals)
-        ax.set_ylim(lo - 0.25 * (hi - lo), hi + 1.6 * (hi - lo))
-        ax.set_xlim(0, full)
+        # Start at START_FRAC of training and fit the y-axis to every visible
+        # point, so no curve leaves the frame (early loss is far higher).
+        x0 = START_FRAC * full
+        vis = [v for x, y in curves[st].values() for xx, v in zip(x / 1e6, y) if xx >= x0 - 1e-9]
+        lo, hi = min(vis), max(vis)
+        pad = 0.04 * (hi - lo)
+        ax.set_ylim(lo - pad, hi + 1.6 * pad)
+        ax.set_xlim(x0, full)
         ax.set_title(TITLE[st], fontsize=10.5, loc="left", color="#222", pad=11, fontweight="bold")
         ax.set_xlabel("Images seen (millions)" if img else "Tokens seen (millions)", fontsize=9)
         if st in ("mlp128", "mlp512", "moe"):
